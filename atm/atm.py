@@ -1,6 +1,6 @@
 """Text model of the LabVIEW ATM state machine (CLD sample exam 100928D-01).
 Function names mirror the project's subVIs."""
-import csv, sys
+import csv, math, os, sys, tempfile
 from enum import Enum, auto
 from dataclasses import dataclass, field
 
@@ -44,9 +44,21 @@ def find_account(accounts, number):
     return next((a for a in accounts if a.number == number), None)
 
 def update_account_balance(accounts, acct, new_balance, path):
-    acct.balance = round(new_balance, 2)
-    with open(path, "w", newline="") as f:
-        csv.writer(f).writerows([a.number, a.pin, a.name, f"{a.balance:.2f}"] for a in accounts)
+    """Persist atomically; change in-memory balance only after the save succeeds."""
+    new_balance = round(new_balance, 2)
+    if not math.isfinite(new_balance):
+        raise ValueError("balance out of range")
+    rows = [[a.number, a.pin, a.name, f"{(new_balance if a is acct else a.balance):.2f}"]
+            for a in accounts]
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            csv.writer(f).writerows(rows)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp): os.remove(tmp)
+        raise
+    acct.balance = new_balance
 
 def build_message(kind, text=""):   # Build ATM Message.vi (kind: info/error)
     return f"{'ERROR: ' if kind == 'error' else ''}{text}"
@@ -77,14 +89,19 @@ def step(d: ATMData, user_input: str, path=None) -> ATMData:
         elif action is State.EXIT: d.state, d.message, d.current = State.ENTER_ACCOUNT, "Goodbye", None
         else: d.message = build_message("error", f"Choose one of {labels}")
     elif s in (State.WITHDRAW, State.DEPOSIT):
-        try: amt = float(user_input); assert amt > 0
-        except Exception: d.message = build_message("error", "Invalid amount"); return d
+        try: amt = float(user_input)
+        except ValueError: amt = float("nan")
+        if not (math.isfinite(amt) and amt > 0):
+            d.message = build_message("error", "Invalid amount"); return d
         if s is State.WITHDRAW and amt > d.current.balance:
             d.message = build_message("error", "Insufficient funds")
         else:
             sign = -1 if s is State.WITHDRAW else 1
-            update_account_balance(d.accounts, d.current, d.current.balance + sign * amt, path)
-            d.message = f"New balance: ${d.current.balance:.2f}"
+            try:
+                update_account_balance(d.accounts, d.current, d.current.balance + sign * amt, path)
+                d.message = f"New balance: ${d.current.balance:.2f}"
+            except (ValueError, OSError):
+                d.message = build_message("error", "Transaction failed; balance unchanged")
         d.state = State.MAIN_MENU
     return d
 
