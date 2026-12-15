@@ -19,6 +19,7 @@ class ATMData:                # ATM Data.ctl (state-machine shift register)
     current: Account | None = None
     message: str = "Enter account number"
     tries: int = 0
+    locked: set = field(default_factory=set)   # accounts locked for this run
 
 def get_main_menu():                       # Get Main Menu.vi -> ATM Menu.ctl
     """Each item: (label, side of screen, action)."""
@@ -43,13 +44,18 @@ def read_accounts(path):
 def find_account(accounts, number):
     return next((a for a in accounts if a.number == number), None)
 
-def update_account_balance(accounts, acct, new_balance, path):
-    """Persist atomically; change in-memory balance only after the save succeeds."""
-    new_balance = round(new_balance, 2)
-    if not math.isfinite(new_balance):
+def update_account_balance(accounts, acct, delta, path):
+    """Apply delta to the balance currently on disk (not our stale snapshot), persist
+    atomically, then update memory. Not a lock: it narrows, not closes, the race
+    between simultaneous sessions."""
+    fresh = read_accounts(path)
+    target = find_account(fresh, acct.number)
+    if target is None: raise ValueError("account missing")
+    new_balance = round(target.balance + delta, 2)
+    if not math.isfinite(new_balance) or new_balance < 0:
         raise ValueError("balance out of range")
-    rows = [[a.number, a.pin, a.name, f"{(new_balance if a is acct else a.balance):.2f}"]
-            for a in accounts]
+    target.balance = new_balance
+    rows = [[a.number, a.pin, a.name, f"{a.balance:.2f}"] for a in fresh]
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
     try:
         with os.fdopen(fd, "w", newline="") as f:
@@ -58,7 +64,8 @@ def update_account_balance(accounts, acct, new_balance, path):
     except BaseException:
         if os.path.exists(tmp): os.remove(tmp)
         raise
-    acct.balance = new_balance
+    for a in accounts:
+        a.balance = next(x.balance for x in fresh if x.number == a.number)
 
 def build_message(kind, text=""):   # Build ATM Message.vi (kind: info/error)
     return f"{'ERROR: ' if kind == 'error' else ''}{text}"
@@ -69,7 +76,9 @@ def step(d: ATMData, user_input: str, path=None) -> ATMData:
     s = d.state
     if s is State.ENTER_ACCOUNT:
         acct = find_account(d.accounts, user_input)
-        if acct: d.current, d.tries, d.state, d.message = acct, 0, State.ENTER_PIN, "Enter PIN"
+        if acct and acct.number in d.locked:
+            d.message = build_message("error", "Account locked; contact the bank")
+        elif acct: d.current, d.tries, d.state, d.message = acct, 0, State.ENTER_PIN, "Enter PIN"
         else: d.message = build_message("error", "Unknown account")
     elif s is State.ENTER_PIN:
         if user_input == d.current.pin:
@@ -77,6 +86,7 @@ def step(d: ATMData, user_input: str, path=None) -> ATMData:
         else:
             d.tries += 1
             if d.tries >= 3:
+                d.locked.add(d.current.number)
                 d.current, d.state = None, State.ENTER_ACCOUNT
                 d.message = build_message("error", "Too many attempts; card retained")
             else: d.message = build_message("error", "Wrong PIN")
@@ -98,7 +108,7 @@ def step(d: ATMData, user_input: str, path=None) -> ATMData:
         else:
             sign = -1 if s is State.WITHDRAW else 1
             try:
-                update_account_balance(d.accounts, d.current, d.current.balance + sign * amt, path)
+                update_account_balance(d.accounts, d.current, sign * amt, path)
                 d.message = f"New balance: ${d.current.balance:.2f}"
             except (ValueError, OSError):
                 d.message = build_message("error", "Transaction failed; balance unchanged")
